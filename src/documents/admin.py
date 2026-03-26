@@ -100,24 +100,24 @@ class DocumentAdmin(GuardedModelAdmin):
         return Document.global_objects.all()
 
     def delete_queryset(self, request, queryset):
-        from documents import index
+        from documents.search.utils import get_search_backend
 
-        with index.open_index_writer() as writer:
-            for o in queryset:
-                index.remove_document(writer, o)
+        backend = get_search_backend()
+        for o in queryset:
+            backend.remove_document(o.pk)
 
         super().delete_queryset(request, queryset)
 
     def delete_model(self, request, obj):
-        from documents import index
+        from documents.search.utils import get_search_backend
 
-        index.remove_document_from_index(obj)
+        get_search_backend().remove_document(obj.pk)
         super().delete_model(request, obj)
 
     def save_model(self, request, obj, form, change):
-        from documents import index
+        from documents.search.utils import get_search_backend
 
-        index.add_or_update_document(obj)
+        get_search_backend().update_document(obj)
         super().save_model(request, obj, form, change)
 
 

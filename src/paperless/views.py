@@ -37,6 +37,7 @@ from rest_framework.viewsets import ModelViewSet
 
 from documents.index import DelayedQuery
 from documents.permissions import PaperlessObjectPermissions
+from documents.search.base import SearchResultPage
 from documents.tasks import llmindex_index
 from paperless.filters import GroupFilterSet
 from paperless.filters import UserFilterSet
@@ -73,7 +74,9 @@ class StandardPagination(PageNumberPagination):
 
     def get_all_result_ids(self):
         query = self.page.paginator.object_list
-        if isinstance(query, DelayedQuery):
+        if isinstance(query, SearchResultPage):
+            return query.values_list("pk", flat=True)
+        elif isinstance(query, DelayedQuery):
             try:
                 ids = [
                     query.searcher.ixreader.stored_fields(

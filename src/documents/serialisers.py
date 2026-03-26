@@ -1258,7 +1258,11 @@ class DocumentSerializer(
 
 class SearchResultListSerializer(serializers.ListSerializer):
     def to_representation(self, hits):
-        document_ids = [hit["id"] for hit in hits]
+        from documents.search.base import SearchHit
+
+        document_ids = [
+            hit.doc_id if isinstance(hit, SearchHit) else hit["id"] for hit in hits
+        ]
         # Fetch all Document objects in the list in one SQL query.
         documents = self.child.fetch_documents(document_ids)
         self.child.context["documents"] = documents
@@ -1289,29 +1293,46 @@ class SearchResultSerializer(DocumentSerializer):
         }
 
     def to_representation(self, hit):
-        # Again we first check if the parent has already fetched the documents.
+        from documents.search.base import SearchHit
+
         documents = self.context.get("documents")
-        # Otherwise we fetch this document.
-        if documents is None:  # pragma: no cover
-            # In practice we only serialize **lists** of whoosh.searching.Hit.
-            # I'm keeping this check for completeness but marking it no cover for now.
-            documents = self.fetch_documents([hit["id"]])
-        document = documents[hit["id"]]
 
-        notes = ",".join(
-            [str(c.note) for c in document.notes.all()],
-        )
-        r = super().to_representation(document)
-        r["__search_hit__"] = {
-            "score": hit.score,
-            "highlights": hit.highlights("content", text=document.content),
-            "note_highlights": (
-                hit.highlights("notes", text=notes) if document else None
-            ),
-            "rank": hit.rank,
-        }
+        if isinstance(hit, SearchHit):
+            # New backend path: SearchHit from SearchBackend
+            doc_id = hit.doc_id
+            if documents is None:
+                documents = self.fetch_documents([doc_id])
+            document = documents.get(doc_id)
+            if document is None:
+                return None
 
-        return r
+            r = super().to_representation(document)
+            r["__search_hit__"] = {
+                "score": hit.score,
+                "highlights": hit.highlights,
+                "note_highlights": hit.note_highlights,
+                "rank": hit.rank,
+            }
+            return r
+        else:
+            # Legacy Whoosh Hit path
+            if documents is None:  # pragma: no cover
+                documents = self.fetch_documents([hit["id"]])
+            document = documents[hit["id"]]
+
+            notes = ",".join(
+                [str(c.note) for c in document.notes.all()],
+            )
+            r = super().to_representation(document)
+            r["__search_hit__"] = {
+                "score": hit.score,
+                "highlights": hit.highlights("content", text=document.content),
+                "note_highlights": (
+                    hit.highlights("notes", text=notes) if document else None
+                ),
+                "rank": hit.rank,
+            }
+            return r
 
     class Meta(DocumentSerializer.Meta):
         list_serializer_class = SearchResultListSerializer

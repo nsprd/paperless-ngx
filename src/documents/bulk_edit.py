@@ -349,11 +349,11 @@ def delete(doc_ids: list[int]) -> Literal["OK"]:
 
         Document.objects.filter(id__in=delete_ids).delete()
 
-        from documents import index
+        from documents.search.utils import get_search_backend
 
-        with index.open_index_writer() as writer:
-            for id in delete_ids:
-                index.remove_document_by_id(writer, id)
+        backend = get_search_backend()
+        for doc_id in delete_ids:
+            backend.remove_document(doc_id)
 
         status_mgr = DocumentsStatusManager()
         status_mgr.send_documents_deleted(delete_ids)

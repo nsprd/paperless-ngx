@@ -34,4 +34,32 @@ class DocumentsConfig(AppConfig):
 
         import documents.schema  # noqa: F401
 
+        # Queue search vector backfill on startup (if PostgreSQL FTS is active)
+        self._schedule_search_vector_backfill()
+
         AppConfig.ready(self)
+
+    @staticmethod
+    def _schedule_search_vector_backfill():
+        """Schedule one-shot backfill of search_vector for existing documents."""
+        import os
+
+        from django.conf import settings
+
+        # Only backfill when using PostgreSQL FTS backend
+        if "django.contrib.postgres" not in settings.INSTALLED_APPS:
+            return
+        if getattr(settings, "SEARCH_BACKEND", "auto") == "whoosh":
+            return
+
+        # Avoid scheduling during migrations or management commands
+        if os.environ.get("PAPERLESS_SKIP_BACKFILL"):
+            return
+
+        try:
+            from documents.tasks import backfill_search_vectors
+
+            # Delay the task to let the app fully start
+            backfill_search_vectors.apply_async(countdown=30)
+        except Exception:
+            pass  # Celery may not be available (e.g. during tests)

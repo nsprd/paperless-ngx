@@ -26,6 +26,11 @@ from django.db.models.functions import Length
 from django.db.models.functions import Substr
 from django_softdelete.models import SoftDeleteModel
 
+_POSTGRES_SEARCH = "django.contrib.postgres" in settings.INSTALLED_APPS
+if _POSTGRES_SEARCH:
+    from django.contrib.postgres.indexes import GinIndex
+    from django.contrib.postgres.search import SearchVectorField
+
 from documents.data_models import DocumentSource
 from documents.parsers import get_default_file_extension
 
@@ -335,10 +340,18 @@ class Document(SoftDeleteModel, ModelWithOwner):  # type: ignore[django-manager-
         help_text=_("Optional short label for a document version."),
     )
 
+    if _POSTGRES_SEARCH:
+        search_vector = SearchVectorField(null=True, editable=False)
+
     class Meta:
         ordering = ("-created",)
         verbose_name = _("document")
         verbose_name_plural = _("documents")
+        indexes = (
+            [GinIndex(fields=["search_vector"], name="documents_search_vector_gin")]
+            if _POSTGRES_SEARCH
+            else []
+        )
         constraints = [
             models.UniqueConstraint(
                 fields=["root_document", "version_index"],

@@ -790,15 +790,13 @@ def cleanup_user_deletion(sender, instance: User | Group, **kwargs) -> None:
 
 
 def add_to_index(sender, document, **kwargs) -> None:
-    from documents import index
+    from documents.search.utils import get_search_backend
 
-    index.add_or_update_document(document)
+    backend = get_search_backend()
+    backend.update_document(document)
     if document.root_document_id is not None and document.root_document is not None:
         # keep in sync when a new version is consumed.
-        index.add_or_update_document(
-            document.root_document,
-            effective_content=document.content,
-        )
+        backend.update_document(document.root_document)
 
 
 def run_workflows_added(

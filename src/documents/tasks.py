@@ -84,19 +84,81 @@ def _identity(iterable: Iterable[_T]) -> Iterable[_T]:
 
 @shared_task
 def index_optimize() -> None:
-    ix = index.open_index()
-    writer = AsyncWriter(ix)
-    writer.commit(optimize=True)
+    from documents.search.utils import get_search_backend
+
+    get_search_backend().optimize()
+
+    # Safety net: backfill any documents with NULL search vectors
+    backfill_search_vectors()
 
 
 def index_reindex(*, iter_wrapper: IterWrapper[Document] = _identity) -> None:
-    documents = Document.objects.all()
+    from documents.search.utils import get_search_backend
 
-    ix = index.open_index(recreate=True)
+    backend = get_search_backend()
+    documents = Document.objects.filter(root_document__isnull=True)
+    backend.rebuild_index(iter_wrapper(documents))
 
-    with AsyncWriter(ix) as writer:
-        for document in iter_wrapper(documents):
-            index.update_document(writer, document)
+
+@shared_task
+def backfill_search_vectors() -> None:
+    """Backfill search_vector for documents that have NULL vectors.
+
+    This runs as a one-shot task on startup after migration 0017,
+    and also as a safety net during the nightly index_optimize task.
+    """
+    from documents.models import Document as DocModel
+
+    if not hasattr(DocModel, "search_vector"):
+        return
+
+    null_count = DocModel.objects.filter(
+        root_document__isnull=True,
+        search_vector__isnull=True,
+    ).count()
+
+    if null_count == 0:
+        return
+
+    logger.info(
+        "Backfilling search_vector for %d documents...",
+        null_count,
+    )
+
+    from documents.search.utils import get_search_backend
+
+    backend = get_search_backend()
+
+    batch_size = 1000
+    processed = 0
+    last_pk = 0
+
+    while True:
+        batch = list(
+            DocModel.objects.filter(
+                root_document__isnull=True,
+                search_vector__isnull=True,
+                pk__gt=last_pk,
+            )
+            .select_related("correspondent", "document_type")
+            .prefetch_related("tags", "notes", "custom_fields")
+            .order_by("pk")[:batch_size],
+        )
+        if not batch:
+            break
+
+        for doc in batch:
+            backend.update_document(doc)
+
+        last_pk = batch[-1].pk
+        processed += len(batch)
+        logger.info(
+            "Backfilled search_vector: %d / %d",
+            processed,
+            null_count,
+        )
+
+    logger.info("Search vector backfill complete: %d documents processed.", processed)
 
 
 @shared_task
@@ -270,9 +332,10 @@ def sanity_check(*, scheduled=True, raise_on_error=True):
 
 @shared_task
 def bulk_update_documents(document_ids) -> None:
-    documents = Document.objects.filter(id__in=document_ids)
+    from documents.search.utils import get_search_backend
 
-    ix = index.open_index()
+    documents = Document.objects.filter(id__in=document_ids)
+    backend = get_search_backend()
 
     for doc in documents:
         clear_document_caches(doc.pk)
@@ -283,9 +346,8 @@ def bulk_update_documents(document_ids) -> None:
         )
         post_save.send(Document, instance=doc, created=False)
 
-    with AsyncWriter(ix) as writer:
-        for doc in documents:
-            index.update_document(writer, doc)
+    for doc in documents:
+        backend.update_document(doc)
 
     ai_config = AIConfig()
     if ai_config.llm_index_enabled:
@@ -390,8 +452,9 @@ def update_document_content_maybe_archive_file(document_id) -> None:
             logger.info(
                 f"Updating index for document {document_id} ({document.archive_checksum})",
             )
-            with index.open_index_writer() as writer:
-                index.update_document(writer, document)
+            from documents.search.utils import get_search_backend
+
+            get_search_backend().update_document(document)
 
             ai_config = AIConfig()
             if ai_config.llm_index_enabled:

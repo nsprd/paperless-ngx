@@ -972,9 +972,9 @@ class DocumentViewSet(
             response_data["content"] = content_doc.content
         response = Response(response_data)
 
-        from documents import index
+        from documents.search.utils import get_search_backend
 
-        index.add_or_update_document(refreshed_doc)
+        get_search_backend().update_document(refreshed_doc)
 
         document_updated.send(
             sender=self.__class__,
@@ -984,9 +984,9 @@ class DocumentViewSet(
         return response
 
     def destroy(self, request, *args, **kwargs):
-        from documents import index
+        from documents.search.utils import get_search_backend
 
-        index.remove_document_from_index(self.get_object())
+        get_search_backend().remove_document(self.get_object().pk)
         try:
             return super().destroy(request, *args, **kwargs)
         except Exception as e:
@@ -1393,9 +1393,9 @@ class DocumentViewSet(
                 doc.modified = timezone.now()
                 doc.save()
 
-                from documents import index
+                from documents.search.utils import get_search_backend
 
-                index.add_or_update_document(doc)
+                get_search_backend().update_document(doc)
 
                 notes = serializer.to_representation(doc).get("notes")
 
@@ -1430,9 +1430,9 @@ class DocumentViewSet(
             doc.modified = timezone.now()
             doc.save()
 
-            from documents import index
+            from documents.search.utils import get_search_backend
 
-            index.add_or_update_document(doc)
+            get_search_backend().update_document(doc)
 
             notes = serializer.to_representation(doc).get("notes")
 
@@ -1744,12 +1744,13 @@ class DocumentViewSet(
                 "Cannot delete the root/original version. Delete the document instead.",
             )
 
-        from documents import index
+        from documents.search.utils import get_search_backend
 
-        index.remove_document_from_index(version_doc)
+        backend = get_search_backend()
+        backend.remove_document(version_doc.pk)
         version_doc_id = version_doc.id
         version_doc.delete()
-        index.add_or_update_document(root_doc)
+        backend.update_document(root_doc)
         if settings.AUDIT_LOG_ENABLED:
             actor = (
                 request.user if request.user and request.user.is_authenticated else None
@@ -1949,10 +1950,6 @@ class ChatStreamingView(GenericAPIView):
     ),
 )
 class UnifiedSearchViewSet(DocumentViewSet):
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.searcher = None
-
     def get_serializer_class(self):
         if self._is_search_request():
             return SearchResultSerializer
@@ -1965,17 +1962,32 @@ class UnifiedSearchViewSet(DocumentViewSet):
             or "more_like_id" in self.request.query_params
         )
 
-    def filter_queryset(self, queryset):
-        filtered_queryset = super().filter_queryset(queryset)
+    def list(self, request, *args, **kwargs):
+        if not self._is_search_request():
+            return super().list(request)
 
-        if self._is_search_request():
-            if "query" in self.request.query_params:
-                from documents import index
+        from documents.search.base import SearchResultPage
+        from documents.search.utils import get_search_backend
 
-                query_class = index.DelayedFullTextQuery
-            elif "more_like_id" in self.request.query_params:
+        try:
+            backend = get_search_backend()
+            filtered_qs = super().filter_queryset(self.get_queryset())
+            page_size = self.paginator.get_page_size(request)
+            page_num = int(request.query_params.get(self.paginator.page_query_param, 1))
+            ordering = request.query_params.get("ordering")
+
+            if "query" in request.query_params:
+                result = backend.search(
+                    query_str=request.query_params["query"],
+                    filter_queryset=filtered_qs,
+                    page=page_num,
+                    page_size=page_size,
+                    ordering=ordering,
+                    user=request.user,
+                )
+            elif "more_like_id" in request.query_params:
                 try:
-                    more_like_doc_id = int(self.request.query_params["more_like_id"])
+                    more_like_doc_id = int(request.query_params["more_like_id"])
                     more_like_doc = Document.objects.select_related("owner").get(
                         pk=more_like_doc_id,
                     )
@@ -1983,58 +1995,40 @@ class UnifiedSearchViewSet(DocumentViewSet):
                     raise PermissionDenied(_("Invalid more_like_id"))
 
                 if not has_perms_owner_aware(
-                    self.request.user,
+                    request.user,
                     "view_document",
                     more_like_doc,
                 ):
                     raise PermissionDenied(_("Insufficient permissions."))
 
-                from documents import index
-
-                query_class = index.DelayedMoreLikeThisQuery
+                result = backend.more_like_this(
+                    doc_id=more_like_doc_id,
+                    filter_queryset=filtered_qs,
+                    page=page_num,
+                    page_size=page_size,
+                    user=request.user,
+                )
             else:
                 raise ValueError
 
-            return query_class(
-                self.searcher,
-                self.request.query_params,
-                self.paginator.get_page_size(self.request),
-                filter_queryset=filtered_queryset,
+            # Wrap result for pagination
+            result_page = SearchResultPage(result)
+            page = self.paginate_queryset(result_page)
+
+            serializer = self.get_serializer(page, many=True)
+            response = self.get_paginated_response(serializer.data)
+            response.data["corrected_query"] = result.suggested_correction
+
+            return response
+        except NotFound:
+            raise
+        except PermissionDenied as e:
+            return HttpResponseForbidden(str(e.detail))
+        except Exception as e:
+            logger.warning(f"An error occurred listing search results: {e!s}")
+            return HttpResponseBadRequest(
+                "Error listing search results, check logs for more detail.",
             )
-        else:
-            return filtered_queryset
-
-    def list(self, request, *args, **kwargs):
-        if self._is_search_request():
-            from documents import index
-
-            try:
-                with index.open_index_searcher() as s:
-                    self.searcher = s
-                    queryset = self.filter_queryset(self.get_queryset())
-                    page = self.paginate_queryset(queryset)
-
-                    serializer = self.get_serializer(page, many=True)
-                    response = self.get_paginated_response(serializer.data)
-
-                    response.data["corrected_query"] = (
-                        queryset.suggested_correction
-                        if hasattr(queryset, "suggested_correction")
-                        else None
-                    )
-
-                    return response
-            except NotFound:
-                raise
-            except PermissionDenied as e:
-                return HttpResponseForbidden(str(e.detail))
-            except Exception as e:
-                logger.warning(f"An error occurred listing search results: {e!s}")
-                return HttpResponseBadRequest(
-                    "Error listing search results, check logs for more detail.",
-                )
-        else:
-            return super().list(request)
 
     @action(detail=False, methods=["GET"], name="Get Next ASN")
     def next_asn(self, request, *args, **kwargs):
@@ -2813,13 +2807,10 @@ class SearchAutoCompleteView(GenericAPIView):
         else:
             limit = 10
 
-        from documents import index
-
-        ix = index.open_index()
+        from documents.search.utils import get_search_backend
 
         return Response(
-            index.autocomplete(
-                ix,
+            get_search_backend().autocomplete(
                 term,
                 limit,
                 user,
@@ -2891,19 +2882,18 @@ class GlobalSearchView(PassUserMixin):
             docs = all_docs.filter(title__icontains=query)
             if not db_only and len(docs) < OBJECT_LIMIT:
                 # If we don't have enough results, search by content
-                from documents import index
+                from documents.search.utils import get_search_backend
 
-                with index.open_index_searcher() as s:
-                    fts_query = index.DelayedFullTextQuery(
-                        s,
-                        request.query_params,
-                        OBJECT_LIMIT,
-                        filter_queryset=all_docs,
-                    )
-                    results = fts_query[0:1]
-                    docs = docs | Document.objects.filter(
-                        id__in=[r["id"] for r in results],
-                    )
+                result = get_search_backend().search(
+                    query_str=query,
+                    filter_queryset=all_docs,
+                    page=1,
+                    page_size=OBJECT_LIMIT,
+                    user=request.user,
+                )
+                docs = docs | Document.objects.filter(
+                    id__in=[hit.doc_id for hit in result.hits],
+                )
             docs = docs[:OBJECT_LIMIT]
         saved_views = (
             get_objects_for_user_owner_aware(
@@ -4102,16 +4092,42 @@ class SystemStatusView(PassUserMixin):
 
         index_error = None
         try:
-            ix = index.open_index()
-            index_status = "OK"
-            index_last_modified = make_aware(
-                datetime.fromtimestamp(ix.last_modified()),
-            )
+            from documents.search.utils import get_search_backend
+            from documents.search.postgres_backend import PostgresSearchBackend
+
+            backend = get_search_backend()
+            if isinstance(backend, PostgresSearchBackend):
+                from documents.models import Document as DocModel
+
+                total = DocModel.objects.filter(
+                    root_document__isnull=True,
+                ).count()
+                filled = DocModel.objects.filter(
+                    root_document__isnull=True,
+                    search_vector__isnull=False,
+                ).count()
+                index_status = "OK" if filled == total else "WARNING"
+                if filled < total:
+                    index_error = (
+                        f"Search vector backfill in progress: {filled}/{total} documents"
+                    )
+                index_last_modified = (
+                    DocModel.objects.filter(root_document__isnull=True)
+                    .order_by("-modified")
+                    .values_list("modified", flat=True)
+                    .first()
+                )
+            else:
+                ix = index.open_index()
+                index_status = "OK"
+                index_last_modified = make_aware(
+                    datetime.fromtimestamp(ix.last_modified()),
+                )
         except Exception as e:
             index_status = "ERROR"
-            index_error = "Error opening index, check logs for more detail."
+            index_error = "Error checking search index, check logs for more detail."
             logger.exception(
-                f"System status detected a possible problem while opening the index: {e}",
+                f"System status detected a possible problem while checking the search index: {e}",
             )
             index_last_modified = None
 
